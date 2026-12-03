@@ -190,7 +190,9 @@ class StopOnLoop(StoppingCriteria):
         self.prompt_length = prompt_length
 
     def __call__(self, input_ids, scores, **kwargs):
-        done = [loop_period(row[self.prompt_length :].tolist()) is not None for row in input_ids]
+        window = LOOP_MAX_PERIOD * max(LOOP_MIN_REPEATS, -(-LOOP_MIN_SPAN // LOOP_MAX_PERIOD))
+        start = max(self.prompt_length, input_ids.shape[1] - window)
+        done = [loop_period(row[start:].tolist()) is not None for row in input_ids]
         return torch.tensor(done, device=input_ids.device)
 
 
