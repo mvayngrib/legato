@@ -1,0 +1,8 @@
+.git
+.venv
+datasets
+outputs
+segments
+software
+wandb
+**/__pycache__
