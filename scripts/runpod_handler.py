@@ -11,7 +11,14 @@ abc_transcription, segments_transcription, segment_count, segment_boxes,
 segment_box_confidences, segment_classes, segment_confidences, image_width, image_height.
 
 Segmentation crops and transcription go through legato.pipeline, so the ABC matches
-what Legato2 produces for the same page; this file only adds the per-segment metadata.
+what Legato2 produces for the same page, with two exceptions that only apply when a page
+would otherwise lose systems (both can be turned off with LOOP_GUARD=false):
+
+- A system whose output falls into a repeating loop is stopped early and retried once
+  with a higher repetition penalty. If it still loops, the repetition is cut, the system
+  is flagged in segment_flags, and it is left out of the context for the systems below.
+- Systems that upstream's merge cannot align are appended voice by voice instead of
+  being dropped from abc_transcription.
 """
 import base64
 import io
@@ -29,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
-from transformers import GenerationConfig  # noqa: E402
+from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList  # noqa: E402
 
 from legato.pipeline import (  # noqa: E402
     DEFAULT_BEAM_SIZE,
@@ -44,14 +51,15 @@ from legato.pipeline import (  # noqa: E402
     normalize_xyxy,
     process_image_single,
 )
-from utils.merge_abc import merge_abc  # noqa: E402
+from copy import deepcopy  # noqa: E402
+
+from utils.merge_abc import concat_abc_by_voice, merge_abc, merge_abc_by_voice  # noqa: E402
 
 
 DEVICE = os.environ.get("DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/legato-2")
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-# fp32 is what upstream's published evaluation used. fp16 can make the transcriber loop on
-# harder systems until max_length, which truncates the rest of the page.
+# fp32 is what upstream's published evaluation used.
 DTYPE = os.environ.get("DTYPE", "fp32").strip().lower()
 if DTYPE not in DTYPES:
     raise ValueError(f"DTYPE must be one of {sorted(DTYPES)}, got {DTYPE!r}")
@@ -61,6 +69,14 @@ REPETITION_PENALTY = float(os.environ.get("REPETITION_PENALTY", DEFAULT_REPETITI
 YOLO_CONF = float(os.environ.get("YOLO_CONF", DEFAULT_YOLO_CONF))
 YOLO_IMGSZ = int(os.environ.get("YOLO_IMGSZ", DEFAULT_YOLO_IMGSZ))
 TEMP_ROOT = os.environ.get("TEMP_ROOT", tempfile.gettempdir())
+LOOP_GUARD = os.environ.get("LOOP_GUARD", "true").strip().lower() not in ("0", "false", "no")
+RETRY_REPETITION_PENALTY = float(os.environ.get("RETRY_REPETITION_PENALTY", "1.3"))
+# A tail counts as a loop once one pattern of up to LOOP_MAX_PERIOD tokens repeats for at
+# least LOOP_MIN_SPAN tokens and LOOP_MIN_REPEATS times. Legitimately repeated bars within
+# one system stay far below this.
+LOOP_MAX_PERIOD = 48
+LOOP_MIN_SPAN = 120
+LOOP_MIN_REPEATS = 6
 MAX_BEAM_SIZE = 10
 
 print("RunPod Legato 2 handler initializing")
@@ -73,6 +89,8 @@ for key, value in [
     ("Repetition penalty", REPETITION_PENALTY),
     ("YOLO conf", YOLO_CONF),
     ("YOLO imgsz", YOLO_IMGSZ),
+    ("Loop guard", LOOP_GUARD),
+    ("Retry repetition penalty", RETRY_REPETITION_PENALTY),
 ]:
     print(f"  {key}: {value}")
 
@@ -148,55 +166,140 @@ def segment(image_path: str, out_dir: str, boxes: Optional[list]):
     }
 
 
+def loop_period(tokens: List[int]) -> Optional[int]:
+    """Period of a repeating tail in tokens, or None if the tail does not repeat."""
+    n = len(tokens)
+    for period in range(1, LOOP_MAX_PERIOD + 1):
+        repeats = max(LOOP_MIN_REPEATS, -(-LOOP_MIN_SPAN // period))
+        span = period * repeats
+        if n >= span and tokens[n - span :] == tokens[n - period :] * repeats:
+            return period
+    return None
+
+
+def cut_loop(tokens: List[int], period: int) -> List[int]:
+    """Drop a repeating tail, keeping one copy of the repeated pattern."""
+    start = len(tokens) - period
+    while start - period >= 0 and tokens[start - period : start] == tokens[start : start + period]:
+        start -= period
+    return tokens[: start + period]
+
+
+class StopOnLoop(StoppingCriteria):
+    def __init__(self, prompt_length: int):
+        self.prompt_length = prompt_length
+
+    def __call__(self, input_ids, scores, **kwargs):
+        done = [loop_period(row[self.prompt_length :].tolist()) is not None for row in input_ids]
+        return torch.tensor(done, device=input_ids.device)
+
+
+def generate_system(image_path: str, prefix: str, beam_size: int, repetition_penalty: float):
+    """One system, as legato.pipeline.transcribe_segments generates it.
+
+    Returns (text, confidence, status) where status is "ok", "loop" or "max_length".
+    """
+    with Image.open(image_path) as img:
+        inputs = omr.processor(
+            images=[img],
+            prefixes=[prefix],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+        )
+
+    inputs.pop("token_type_ids", None)
+    inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
+    inputs["pixel_values"] = inputs["pixel_values"].to(omr.model.dtype)
+    prompt_length = inputs["input_ids"].shape[1]
+
+    generation_config = GenerationConfig(
+        max_length=MAX_LENGTH,
+        num_beams=beam_size,
+        repetition_penalty=repetition_penalty,
+    )
+    stopping = StoppingCriteriaList([StopOnLoop(prompt_length)]) if LOOP_GUARD else None
+    with torch.no_grad():
+        outputs = omr.model.generate(
+            **inputs,
+            generation_config=generation_config,
+            stopping_criteria=stopping,
+            use_model_defaults=False,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+
+    tokens = outputs.sequences[0][prompt_length:].tolist()
+    eos = omr.model.generation_config.eos_token_id
+    eos_ids = {eos} if isinstance(eos, int) else set(eos or [])
+    period = loop_period(tokens) if LOOP_GUARD else None
+    if period is not None:
+        status, tokens = "loop", cut_loop(tokens, period)
+    elif prompt_length + len(tokens) >= MAX_LENGTH and not (tokens and tokens[-1] in eos_ids):
+        status = "max_length"
+    else:
+        status = "ok"
+
+    text = omr.processor.tokenizer.decode(tokens, skip_special_tokens=True)
+    return text, sequence_confidence(outputs, beam_size), status
+
+
 def transcribe(segment_paths: List[str], beam_size: int):
-    """legato.pipeline.transcribe_segments, plus a confidence per segment.
+    """legato.pipeline.transcribe_segments, plus a confidence and a flag per segment.
 
     Confidence is the geometric-mean token probability of the chosen sequence (0..1):
     exp(sequences_scores) for beam search, the mean normalized transition score for
     greedy decoding. Requesting scores does not change the generated tokens.
     """
-    generation_config = GenerationConfig(
-        max_length=MAX_LENGTH,
-        num_beams=beam_size,
-        repetition_penalty=REPETITION_PENALTY,
-    )
-
     predicted: List[str] = []
     confidences: List[Optional[float]] = []
+    flags: List[str] = []
     for image_path in segment_paths:
-        prefix = "".join(predicted)
-        with Image.open(image_path) as img:
-            inputs = omr.processor(
-                images=[img],
-                prefixes=[prefix],
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-            )
+        prefix = "".join(text for text, flag in zip(predicted, flags) if flag in ("ok", "retried"))
+        text, confidence, status = generate_system(image_path, prefix, beam_size, REPETITION_PENALTY)
+        if LOOP_GUARD and status != "ok":
+            retry = generate_system(image_path, prefix, beam_size, RETRY_REPETITION_PENALTY)
+            if retry[2] == "ok":
+                text, confidence, status = retry[0], retry[1], "retried"
+        predicted.append(text)
+        confidences.append(confidence)
+        flags.append(status)
 
-        inputs.pop("token_type_ids", None)
-        inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
-        inputs["pixel_values"] = inputs["pixel_values"].to(omr.model.dtype)
+    merged = merge_systems(predicted) if LOOP_GUARD else merge_upstream(predicted)
+    return predicted, confidences, flags, merged
 
-        with torch.no_grad():
-            outputs = omr.model.generate(
-                **inputs,
-                generation_config=generation_config,
-                use_model_defaults=False,
-                return_dict_in_generate=True,
-                output_scores=True,
-            )
 
-        generated = outputs.sequences[0][len(inputs["input_ids"][0]) :]
-        predicted.append(omr.processor.tokenizer.decode(generated, skip_special_tokens=True))
-        confidences.append(sequence_confidence(outputs, beam_size))
-
+def merge_upstream(systems: List[str]) -> str:
     try:
-        merged = merge_abc(predicted)
+        return merge_abc(systems)
     except Exception:
-        merged = "".join(predicted)
+        return "".join(systems)
 
-    return predicted, confidences, merged
+
+def merge_systems(systems: List[str]) -> str:
+    """Upstream's merge, but systems it cannot align are appended rather than dropped.
+
+    merge_abc retries with fewer and fewer systems and returns only the first if none
+    merge, silently losing the rest of the page.
+    """
+    systems = [s for s in systems if s.strip()]
+    if len(systems) <= 1:
+        return systems[0] if systems else ""
+    merged_count, head = 1, systems[0]
+    for count in range(len(systems), 1, -1):
+        try:
+            merged_count, head = count, merge_abc_by_voice(deepcopy(systems[:count]))
+            break
+        except Exception:
+            pass
+    if merged_count == len(systems):
+        return head
+    for parts in ([head] + systems[merged_count:], systems):
+        try:
+            return concat_abc_by_voice(deepcopy(parts))
+        except Exception:
+            pass
+    return "".join(systems)
 
 
 def sequence_confidence(outputs, beam_size: int) -> Optional[float]:
@@ -237,7 +340,7 @@ def run(image: Image.Image, boxes: Optional[list] = None, beam_size: int = BEAM_
         if not seg["paths"]:
             return {"error": "No segments produced; check input image quality."}
 
-        per_segment, confidences, merged = transcribe(seg["paths"], beam_size)
+        per_segment, confidences, flags, merged = transcribe(seg["paths"], beam_size)
         t2 = time.time()
 
     return {
@@ -249,6 +352,7 @@ def run(image: Image.Image, boxes: Optional[list] = None, beam_size: int = BEAM_
         "segment_box_confidences": seg["box_confidences"],
         "segment_classes": seg["classes"],
         "segment_confidences": confidences,
+        "segment_flags": flags,
         "image_width": seg["size"][0],
         "image_height": seg["size"][1],
         "timings": {"segment_s": round(t1 - t0, 3), "transcribe_s": round(t2 - t1, 3)},
