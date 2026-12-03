@@ -47,13 +47,14 @@ from legato.pipeline import (  # noqa: E402
 from utils.merge_abc import merge_abc  # noqa: E402
 
 
-def env_bool(name: str, default: bool) -> bool:
-    return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes")
-
-
 DEVICE = os.environ.get("DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/legato-2")
-FP16 = env_bool("FP16", torch.cuda.is_available())
+DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+# fp32 is what upstream's published evaluation used. fp16 can make the transcriber loop on
+# harder systems until max_length, which truncates the rest of the page.
+DTYPE = os.environ.get("DTYPE", "fp32").strip().lower()
+if DTYPE not in DTYPES:
+    raise ValueError(f"DTYPE must be one of {sorted(DTYPES)}, got {DTYPE!r}")
 BEAM_SIZE = int(os.environ.get("BEAM_SIZE", DEFAULT_BEAM_SIZE))
 MAX_LENGTH = int(os.environ.get("MAX_LENGTH", DEFAULT_MAX_LENGTH))
 REPETITION_PENALTY = float(os.environ.get("REPETITION_PENALTY", DEFAULT_REPETITION_PENALTY))
@@ -66,7 +67,7 @@ print("RunPod Legato 2 handler initializing")
 for key, value in [
     ("Device", DEVICE),
     ("Model path", MODEL_PATH),
-    ("FP16", FP16),
+    ("DTYPE", DTYPE),
     ("Beam size", BEAM_SIZE),
     ("Max length", MAX_LENGTH),
     ("Repetition penalty", REPETITION_PENALTY),
@@ -76,8 +77,8 @@ for key, value in [
     print(f"  {key}: {value}")
 
 _t0 = time.time()
-omr = Legato2.from_pretrained(MODEL_PATH, device=DEVICE, fp16=FP16)
-omr.model.eval()
+omr = Legato2.from_pretrained(MODEL_PATH, device=DEVICE)
+omr.model.to(DTYPES[DTYPE]).eval()
 print(f"Model loaded in {time.time() - _t0:.1f}s")
 
 
@@ -175,6 +176,7 @@ def transcribe(segment_paths: List[str], beam_size: int):
 
         inputs.pop("token_type_ids", None)
         inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
+        inputs["pixel_values"] = inputs["pixel_values"].to(omr.model.dtype)
 
         with torch.no_grad():
             outputs = omr.model.generate(

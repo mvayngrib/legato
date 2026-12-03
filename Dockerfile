@@ -44,6 +44,6 @@ ENV PYTHONPATH="/legato" \
     YOLO_CONFIG_DIR="/tmp/ultralytics"
 
 # Fail the build if the model cannot load offline (e.g. it tries to fetch the Llama encoder).
-RUN DEVICE=cpu FP16=false python3 -c "import sys; sys.path.insert(0, '/legato/scripts'); import runpod_handler"
+RUN DEVICE=cpu DTYPE=fp32 python3 -c "import sys; sys.path.insert(0, '/legato/scripts'); import runpod_handler"
 
 CMD ["python3", "-u", "/legato/scripts/runpod_handler.py"]
