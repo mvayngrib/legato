@@ -9,6 +9,8 @@ Input (job["input"]):
 Output keeps the shape of the legato-1.5 handler so existing clients keep working:
 abc_transcription, segments_transcription, segment_count, segment_boxes,
 segment_box_confidences, segment_classes, segment_confidences, image_width, image_height.
+It adds segment_flags (per system: ok, retried, loop, max_length, restaffed or
+staff_mismatch) and segment_staves (staves counted in each crop, or null).
 
 Segmentation crops and transcription go through legato.pipeline, so the ABC matches
 what Legato2 produces for the same page, with two exceptions that only apply when a page
@@ -19,6 +21,11 @@ would otherwise lose systems (both can be turned off with LOOP_GUARD=false):
   is flagged in segment_flags, and it is left out of the context for the systems below.
 - Systems that upstream's merge cannot align are appended voice by voice instead of
   being dropped from abc_transcription.
+
+With STAFF_CHECK (on by default), each system's staves are counted in its crop. When the
+ABC's %%score line disagrees (the model sometimes invents a voice staff on piano pages),
+the system is retried with the other beam setting (beam 1 for beam search, STAFF_RETRY_BEAM
+for greedy) and the attempt whose staves match is kept.
 """
 import base64
 import io
@@ -26,7 +33,9 @@ import os
 import sys
 import tempfile
 import time
+import re
 import traceback
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -34,6 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
 from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList  # noqa: E402
@@ -71,6 +81,8 @@ YOLO_IMGSZ = int(os.environ.get("YOLO_IMGSZ", DEFAULT_YOLO_IMGSZ))
 TEMP_ROOT = os.environ.get("TEMP_ROOT", tempfile.gettempdir())
 LOOP_GUARD = os.environ.get("LOOP_GUARD", "true").strip().lower() not in ("0", "false", "no")
 RETRY_REPETITION_PENALTY = float(os.environ.get("RETRY_REPETITION_PENALTY", "1.3"))
+STAFF_CHECK = os.environ.get("STAFF_CHECK", "true").strip().lower() not in ("0", "false", "no")
+STAFF_RETRY_BEAM = int(os.environ.get("STAFF_RETRY_BEAM", "3"))
 # A tail counts as a loop once one pattern of up to LOOP_MAX_PERIOD tokens repeats for at
 # least LOOP_MIN_SPAN tokens and LOOP_MIN_REPEATS times. Legitimately repeated bars within
 # one system stay far below this.
@@ -78,6 +90,9 @@ LOOP_MAX_PERIOD = 48
 LOOP_MIN_SPAN = 120
 LOOP_MIN_REPEATS = 6
 MAX_BEAM_SIZE = 10
+STAFF_STRIPS = 8
+# Systems whose text is used as context for the systems below (loops are left out).
+GOOD_FLAGS = ("ok", "retried", "restaffed", "staff_mismatch")
 
 print("RunPod Legato 2 handler initializing")
 for key, value in [
@@ -91,6 +106,8 @@ for key, value in [
     ("YOLO imgsz", YOLO_IMGSZ),
     ("Loop guard", LOOP_GUARD),
     ("Retry repetition penalty", RETRY_REPETITION_PENALTY),
+    ("Staff check", STAFF_CHECK),
+    ("Staff retry beam", STAFF_RETRY_BEAM),
 ]:
     print(f"  {key}: {value}")
 
@@ -246,6 +263,65 @@ def generate_system(image_path: str, prefix: str, beam_size: int, repetition_pen
     return text, sequence_confidence(outputs, beam_size), status
 
 
+def staves_in_strip(dark: np.ndarray) -> Optional[int]:
+    """Count 5-line staves in a strip's dark-pixel mask (rows x cols)."""
+    ink = dark.mean(axis=1)
+    if ink.max() < 0.2:
+        return None
+    rows = np.flatnonzero(ink > 0.5 * ink.max())
+    lines, start = [], rows[0]
+    for a, b in zip(rows, rows[1:]):
+        if b != a + 1:
+            lines.append((start + a) / 2)
+            start = b
+    lines.append((start + rows[-1]) / 2)
+    if len(lines) < 5:
+        return None
+    gaps = np.diff(lines)
+    spacing = np.median(gaps)
+    staves, run = 0, 1
+    for gap in gaps:  # a gap well above the line spacing separates two staves
+        if gap < 1.6 * spacing:
+            run += 1
+        else:
+            staves += run >= 4
+            run = 1
+    staves += run >= 4
+    return int(staves) or None
+
+
+def image_staves(image_path: str) -> Optional[int]:
+    """Staves in a system crop, or None if its staff lines can't be read.
+
+    Staff lines are the rows with the most ink. Counting in narrow vertical strips keeps
+    skewed or curved scan lines nearly horizontal; the most common count wins.
+    """
+    with Image.open(image_path) as img:
+        gray = np.asarray(img.convert("L"), dtype=np.float32)
+    dark = gray < 0.8 * np.median(gray)
+    width = dark.shape[1]
+    edges = np.linspace(0.1 * width, 0.9 * width, STAFF_STRIPS + 1).astype(int)
+    counts = [staves_in_strip(dark[:, a:b]) for a, b in zip(edges, edges[1:])]
+    counts = [c for c in counts if c]
+    return Counter(counts).most_common(1)[0][0] if counts else None
+
+
+def abc_staves(text: str) -> Optional[int]:
+    """Staves in a system's ABC per its %%score line: a parenthesized group is one staff."""
+    lines = re.findall(r"^%%score (.*)$", text, re.M)
+    return len(re.findall(r"\([^)]*\)|\d+", lines[-1])) if lines else None
+
+
+def attempt_system(image_path: str, prefix: str, beam_size: int):
+    """One system, retried with a higher repetition penalty if it loops."""
+    text, confidence, status = generate_system(image_path, prefix, beam_size, REPETITION_PENALTY)
+    if LOOP_GUARD and status != "ok":
+        retry = generate_system(image_path, prefix, beam_size, RETRY_REPETITION_PENALTY)
+        if retry[2] == "ok":
+            text, confidence, status = retry[0], retry[1], "retried"
+    return text, confidence, status
+
+
 def transcribe(segment_paths: List[str], beam_size: int):
     """legato.pipeline.transcribe_segments, plus a confidence and a flag per segment.
 
@@ -256,19 +332,25 @@ def transcribe(segment_paths: List[str], beam_size: int):
     predicted: List[str] = []
     confidences: List[Optional[float]] = []
     flags: List[str] = []
+    staves: List[Optional[int]] = []
     for image_path in segment_paths:
-        prefix = "".join(text for text, flag in zip(predicted, flags) if flag in ("ok", "retried"))
-        text, confidence, status = generate_system(image_path, prefix, beam_size, REPETITION_PENALTY)
-        if LOOP_GUARD and status != "ok":
-            retry = generate_system(image_path, prefix, beam_size, RETRY_REPETITION_PENALTY)
-            if retry[2] == "ok":
-                text, confidence, status = retry[0], retry[1], "retried"
+        prefix = "".join(text for text, flag in zip(predicted, flags) if flag in GOOD_FLAGS)
+        text, confidence, status = attempt_system(image_path, prefix, beam_size)
+        expected = image_staves(image_path) if STAFF_CHECK else None
+        if expected and abc_staves(text) not in (None, expected):
+            other_beam = 1 if beam_size > 1 else STAFF_RETRY_BEAM
+            alt = attempt_system(image_path, prefix, other_beam)
+            if abc_staves(alt[0]) == expected and alt[2] in ("ok", "retried"):
+                text, confidence, status = alt[0], alt[1], "restaffed"
+            elif status in ("ok", "retried"):
+                status = "staff_mismatch"
         predicted.append(text)
         confidences.append(confidence)
         flags.append(status)
+        staves.append(expected)
 
     merged = merge_systems(predicted) if LOOP_GUARD else merge_upstream(predicted)
-    return predicted, confidences, flags, merged
+    return predicted, confidences, flags, staves, merged
 
 
 def merge_upstream(systems: List[str]) -> str:
@@ -342,7 +424,7 @@ def run(image: Image.Image, boxes: Optional[list] = None, beam_size: int = BEAM_
         if not seg["paths"]:
             return {"error": "No segments produced; check input image quality."}
 
-        per_segment, confidences, flags, merged = transcribe(seg["paths"], beam_size)
+        per_segment, confidences, flags, staves, merged = transcribe(seg["paths"], beam_size)
         t2 = time.time()
 
     return {
@@ -355,6 +437,7 @@ def run(image: Image.Image, boxes: Optional[list] = None, beam_size: int = BEAM_
         "segment_classes": seg["classes"],
         "segment_confidences": confidences,
         "segment_flags": flags,
+        "segment_staves": staves,
         "image_width": seg["size"][0],
         "image_height": seg["size"][1],
         "timings": {"segment_s": round(t1 - t0, 3), "transcribe_s": round(t2 - t1, 3)},
