@@ -26,6 +26,10 @@ With STAFF_CHECK (on by default), each system's staves are counted in its crop. 
 ABC's %%score line disagrees (the model sometimes invents a voice staff on piano pages),
 the system is retried with the other beam setting (beam 1 for beam search, STAFF_RETRY_BEAM
 for greedy) and the attempt whose staves match is kept.
+
+With GAP_FILL (on by default), staves that YOLO left outside every box get boxes of their
+own (see staff_gaps.py), with box confidence 0.0. Images are turned upright per their EXIF
+orientation tag before anything else.
 """
 import base64
 import io
@@ -45,7 +49,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageOps  # noqa: E402
 from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList  # noqa: E402
 
 from legato.pipeline import (  # noqa: E402
@@ -65,6 +69,9 @@ from copy import deepcopy  # noqa: E402
 
 from utils.merge_abc import concat_abc_by_voice, merge_abc, merge_abc_by_voice  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from staff_gaps import fill_gaps  # noqa: E402
+
 
 DEVICE = os.environ.get("DEVICE", "cuda:0" if torch.cuda.is_available() else "cpu")
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/legato-2")
@@ -83,6 +90,7 @@ LOOP_GUARD = os.environ.get("LOOP_GUARD", "true").strip().lower() not in ("0", "
 RETRY_REPETITION_PENALTY = float(os.environ.get("RETRY_REPETITION_PENALTY", "1.3"))
 STAFF_CHECK = os.environ.get("STAFF_CHECK", "true").strip().lower() not in ("0", "false", "no")
 STAFF_RETRY_BEAM = int(os.environ.get("STAFF_RETRY_BEAM", "3"))
+GAP_FILL = os.environ.get("GAP_FILL", "true").strip().lower() not in ("0", "false", "no")
 # A tail counts as a loop once one pattern of up to LOOP_MAX_PERIOD tokens repeats for at
 # least LOOP_MIN_SPAN tokens and LOOP_MIN_REPEATS times. Legitimately repeated bars within
 # one system stay far below this.
@@ -108,6 +116,7 @@ for key, value in [
     ("Retry repetition penalty", RETRY_REPETITION_PENALTY),
     ("Staff check", STAFF_CHECK),
     ("Staff retry beam", STAFF_RETRY_BEAM),
+    ("Gap fill", GAP_FILL),
 ]:
     print(f"  {key}: {value}")
 
@@ -133,7 +142,8 @@ def decode_image(image_input) -> Image.Image:
     except Exception as exc:
         raise ValueError("Invalid base64 image input.") from exc
 
-    return Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    # Phone photos are often stored sideways with an EXIF rotation tag; honour it.
+    return ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
 
 
 def reading_order(boxes: Sequence[Sequence[float]]) -> List[int]:
@@ -157,6 +167,13 @@ def segment(image_path: str, out_dir: str, boxes: Optional[list]):
         confs = result.boxes.conf.cpu().tolist()
         names = result.names
         classes = [names.get(int(c), str(int(c))) for c in result.boxes.cls.cpu().tolist()]
+        if GAP_FILL:
+            with Image.open(image_path) as im:
+                gray = np.asarray(im.convert("L"), dtype=np.float32)
+            added = fill_gaps(gray, boxes)
+            boxes += added
+            confs += [0.0] * len(added)  # 0.0 marks a box found from staff lines, not YOLO
+            classes += ["system"] * len(added)
     else:
         confs = [1.0] * len(boxes)
         classes = [None] * len(boxes)
